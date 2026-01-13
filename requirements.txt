@@ -1,0 +1,6 @@
+bleak>=0.21.0
+PyQt5>=5.15.0
+PyQtWebEngine>=5.15.0
+flask>=2.0.0
+flask-cors>=3.0.0
+requests>=2.25.0

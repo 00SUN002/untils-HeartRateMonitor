@@ -4,6 +4,10 @@
 
 HeartRateMonitor.spec
 
+build_exe.py
+
 build/
 
 dist/
+
+logs/

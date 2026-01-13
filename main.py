@@ -1,143 +1,179 @@
+# [file name]: main.py
 #!/usr/bin/env python3
 """
 心率监测系统主程序
 集成BLE心率监测、Web服务器和GUI显示
 """
 
-import sys
-import threading
+import os
 import time
-import logging
+import threading
 import signal
-from typing import NoReturn
+from typing import NoReturn, Optional
 
-# 配置日志
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler('heart_rate_monitor.log', encoding='utf-8')
-    ]
-)
-logger = logging.getLogger("HeartRateMain")
+from src.cli import InteractiveCLI
+from src.logger import init_logging, get_logger
+from src.ble_monitor import get_hr_service, start_heart_rate_monitor, stop_heart_rate_monitor
+from src.web_server import start_server as start_web_server
+from src.utils import load_config
 
-# 导入各模块
-try:
-    from src.view import view
-    from src.heart_rate_monitor import start_heart_rate_monitor, stop_heart_rate_monitor
-    from src.heart_rate_server import start_server
-except ImportError as e:
-    logger.error(f"导入模块失败: {str(e)}")
-    logger.error("请确保所有模块文件都在正确的位置")
-    sys.exit(1)
+# 初始化日志系统
+init_logging()
+logger = get_logger("Main")
 
 
-class HeartRateSystem:
-    """心率监测系统主控制器"""
+class HeartRateMonitorSystem:
+    """心率监测系统主类"""
     
     def __init__(self):
-        self.running = False
-        self.threads = []
-        self.server_thread = None
+        self.cli: Optional[InteractiveCLI] = None
+        self.web_server_thread: Optional[threading.Thread] = None
+        self.ble_service = get_hr_service()
+        self.is_running = False
+        self._shutdown_lock = threading.Lock()
         
-    def start(self) -> None:
-        """启动整个系统"""
-        if self.running:
-            logger.warning("系统已在运行中")
+    def setup(self):
+        """系统初始化"""
+        logger.info("初始化心率监测系统...")
+        
+        # 设置信号处理
+        signal.signal(signal.SIGINT, self._signal_handler)
+        signal.signal(signal.SIGTERM, self._signal_handler)
+        
+        # 创建CLI
+        self.cli = InteractiveCLI()
+        
+        logger.info("系统初始化完成")
+    
+    def _signal_handler(self, signum, frame):
+        """处理系统信号"""
+        logger.info(f"收到信号 {signum}, 正在关闭系统...")
+        self.shutdown()
+    
+    def start_heart_rate_monitor_server(self):
+        """启动心率监测服务"""
+        if self.is_running:
+            logger.info("心率监测服务已在运行中")
             return
             
-        self.running = True
+        logger.info("正在启动心率监测服务...")
+        start_heart_rate_monitor()
+        self.is_running = True
         
-        logger.info("=" * 50)
-        logger.info("启动心率监测系统")
-        logger.info("=" * 50)
+        # 等待启动完成
+        max_wait = 10
+        for i in range(max_wait):
+            if self.ble_service.is_running:
+                logger.info("✓ 心率监测服务已启动")
+                return
+            time.sleep(0.5)
         
-        # 注册信号处理器
-        self._register_signal_handlers()
+        logger.warning("心率监测服务启动超时")
+    
+    def start_web_server(self, port: int = 3030):
+        """启动Web服务器线程"""
+        def run_server():
+            try:
+                start_web_server(host='127.0.0.1', port=port)
+            except Exception as e:
+                logger.error(f"Web服务器启动失败: {str(e)}")
         
+        self.web_server_thread = threading.Thread(
+            target=run_server,
+            daemon=True,
+            name="WebServer-Thread"
+        )
+        self.web_server_thread.start()
+        
+        # 等待服务器启动
+        time.sleep(1)
+        logger.info(f"Web服务器已启动 (端口: {port})")
+    
+    def run(self):
+        """运行主程序"""
         try:
-            # 启动心率Web服务器
-            logger.info("启动Web服务器...")
-            self.server_thread = threading.Thread(
-                target=self._run_server,
-                daemon=True,
-                name="Server-Thread"
-            )
-            self.server_thread.start()
-            self.threads.append(self.server_thread)
+            # 加载配置
+            _, _, _, _, _, port = load_config()
             
-            # 等待服务器启动
-            time.sleep(2)
+            self.start_heart_rate_monitor_server()
+            self.start_web_server(port)
             
-            # 启动心率监测服务
-            logger.info("启动心率监测服务...")
-            start_heart_rate_monitor()
+            logger.info("系统正在运行...")
+            print("\n" + "="*50)
+            print("心率监测系统已启动")
+            print(f"Web界面: http://127.0.0.1:{port}")
+            print("输入 'help' 查看可用命令")
+            print("="*50 + "\n")
             
-            logger.info("系统启动完成")
-            logger.info("-" * 50)
-            
+            # 运行CLI
+            if self.cli:
+                self.cli.cmdloop()
+            else:
+                # 如果没有CLI，保持主线程运行
+                while self.is_running:
+                    time.sleep(1)
+                    
+        except KeyboardInterrupt:
+            logger.info("收到键盘中断信号")
         except Exception as e:
-            logger.error(f"启动系统时出错: {str(e)}")
-            self.stop()
-            sys.exit(1)
+            logger.error(f"运行主程序时出错: {str(e)}")
+            raise
+        finally:
+            self.shutdown()
     
-    def _run_server(self) -> None:
-        """运行服务器线程"""
-        try:
-            start_server(host='127.0.0.1', port=3030)
-        except Exception as e:
-            logger.error(f"服务器运行出错: {str(e)}")
-    
-    def stop(self) -> None:
-        """停止整个系统"""
-        if not self.running:
-            return
+    def shutdown(self):
+        """系统关闭"""
+        with self._shutdown_lock:
+            if not self.is_running:
+                return
+                
+            self.is_running = False
+            logger.info("正在关闭系统...")
             
-        self.running = False
-        
-        logger.info("停止心率监测系统...")
-        
-        # 停止心率监测服务
-        stop_heart_rate_monitor()
-        
-        logger.info("系统已停止")
-        logger.info("=" * 50)
-    
-    def _register_signal_handlers(self) -> None:
-        """注册信号处理器"""
-        def signal_handler(sig, frame):
-            logger.info(f"收到信号 {sig}，正在关闭系统...")
-            self.stop()
-            sys.exit(0)
-            
-        signal.signal(signal.SIGINT, signal_handler)   # Ctrl+C
-        signal.signal(signal.SIGTERM, signal_handler)  # 终止信号
-        
-        if sys.platform != "win32":
-            signal.signal(signal.SIGHUP, signal_handler)  # 终端挂起
+            try:
+                # 停止BLE监测服务
+                stop_heart_rate_monitor()
+                
+                # 给一点时间让回调处理完成
+                time.sleep(0.5)
+                
+                # 停止CLI
+                if self.cli:
+                    self.cli = None
+                
+                # 等待Web服务器线程结束
+                if self.web_server_thread and self.web_server_thread.is_alive():
+                    self.web_server_thread.join(timeout=5)
+                
+            except Exception as e:
+                logger.error(f"关闭系统时出错: {str(e)}")
+            finally:
+                logger.info("系统已关闭")
 
 
 def main() -> NoReturn:
     """主函数"""
-    system = HeartRateSystem()
+    # 设置环境变量，确保子进程使用相同的日志文件
+    if 'HEART_RATE_RUN_ID' not in os.environ:
+        run_id = time.strftime("%Y-%m-%d_%H-%M-%S")
+        os.environ['HEART_RATE_RUN_ID'] = run_id
+        os.environ['HEART_RATE_LOG_DIR'] = 'logs'
+    
+    system = HeartRateMonitorSystem()
     
     try:
-        # 启动系统
-        system.start()
+        # 系统初始化
+        system.setup()
+        # 运行主程序
+        system.run()
         
-        # 启动GUI视图（这会阻塞直到窗口关闭）
-        view()
-        
-    except KeyboardInterrupt:
-        logger.info("用户中断，正在关闭系统...")
     except Exception as e:
-        logger.error(f"系统运行出错: {str(e)}")
+        logger.error(f"系统启动失败: {str(e)}")
+        print(f"错误: {str(e)}")
     finally:
-        # 确保系统正确关闭
-        system.stop()
-    
-    sys.exit(0)
+        print("\n正在关闭所有服务...")
+        system.shutdown()
+        print("再见!")
 
 
 if __name__ == "__main__":
